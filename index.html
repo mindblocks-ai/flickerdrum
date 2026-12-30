@@ -340,6 +340,27 @@
         <option value="off">Off</option>
       </select>
     </div>
+    <div class="row">
+      <label class="small" for="melt">Melt into Ganzfeld</label>
+      <select id="melt">
+        <option value="off" selected>Off</option>
+        <option value="on">On · steady field after the session</option>
+      </select>
+    </div>
+    <div id="meltControls" class="hidden" style="margin-top:14px">
+      <div class="row">
+        <label class="small" for="meltMins">Melt</label>
+        <input type="number" id="meltMins" value="3" min="0.5" max="15" step="0.5">
+        <label class="small" for="fieldMins">then steady field</label>
+        <input type="number" id="fieldMins" value="20" min="1" max="60" step="1">
+        <label class="small">minutes</label>
+      </div>
+      <div class="row">
+        <label class="small" for="noiseVol">Soft noise</label>
+        <input type="range" id="noiseVol" min="0" max="100" value="30" style="max-width:100px">
+      </div>
+      <p class="hint" style="margin:6px 0 0">When the drumming or timer ends, the flicker loses contrast until only an even glow of the flash color is left. Keep your eyes open and your gaze loose. <span id="meltNote"></span></p>
+    </div>
   </fieldset>
 
   <button id="begin" disabled>Begin</button>
@@ -376,6 +397,9 @@ const state = {
   toneW: 0,                // current tone gate weight (may run at the drum's rate, not the light's)
   toneCtx: null, toneGate: null, toneVolNode: null,
   toneBeforeLive: null,    // tone setting parked while the live tab forces it off
+  fadeF: 0,                // fade-in level of the last flicker frame, where the melt picks up
+  melt: null,              // { start, hz, peak, meltS, fieldS } once the session has moved into the melt
+  noiseCtx: null, noiseGain: null,
   xrSession: null, gl: null,
   live: {                  // microphone beat tracker
     ctx: null, analyser: null, buf: null, stream: null, monitoring: false,
@@ -401,6 +425,7 @@ function setMode(mode) {
   updateBegin();
   syncToneForMode();
   updateToneNote();   // the tone note describes the current mode
+  updateMeltNote();
   // canvases drawn while this tab was hidden rendered at 0×0 — redraw now
   if (mode === 'drum' && state.curve) drawCurve();
 }
@@ -475,6 +500,16 @@ function updateToneNote() {
 $('tone').addEventListener('change', updateToneNote);
 $('toneSync').addEventListener('change', updateToneNote);
 updateToneNote();
+
+// the melt starts where the session ends, so an endless session never reaches it
+function updateMeltNote() {
+  $('meltControls').classList.toggle('hidden', $('melt').value !== 'on');
+  const mins = state.mode === 'live' ? $('liveMins') : state.mode === 'fixed' ? $('fixedMins') : null;
+  $('meltNote').textContent = mins && !(+mins.value > 0)
+    ? '⚠ Session length is 0 (until stopped), so the melt will never start — set a length above.' : '';
+}
+for (const id of ['melt', 'liveMins', 'fixedMins']) $(id).addEventListener('input', updateMeltNote);
+updateMeltNote();
 
 /* ---------- live drum: microphone beat tracker ---------- */
 $('micBtn').addEventListener('click', () => openMic());
@@ -1126,12 +1161,14 @@ async function begin(vr) {
   state.toneW = 0;
   state.curveIdx = 0;
   state.beatIdx = 0;
+  state.fadeF = 0;
+  state.melt = null;
   state.lastFrame = performance.now();
 
   if (state.mode === 'drum') {
     const player = $('player');
     player.currentTime = 0;
-    player.onended = () => { if (state.running) stop(true); };
+    player.onended = () => { if (state.running && !startMelt(performance.now())) stop(true); };
     player.onerror = () => { if (state.running) { stop(); status('Audio playback failed.'); } };
     try {
       await player.play();
@@ -1154,6 +1191,7 @@ async function begin(vr) {
     state.startWall = performance.now();
   }
   startTone();
+  startNoise();
 
   if (vr) {
     // the headset is the whole display — no fullscreen, no wake lock, no HUD
@@ -1222,6 +1260,7 @@ function beatPhase(t, m) {
 function advance(now) {
   const dt = Math.min(0.1, (now - state.lastFrame) / 1000);
   state.lastFrame = now;
+  if (state.melt) return advanceMelt(now, dt);
 
   let flickerHz, hudText, arcE, dphase;   // arcE = seconds since the flicker started (drives fade-in);
                                           // dphase = drum-rate phase, undefined when there is no drum
@@ -1262,7 +1301,7 @@ function advance(now) {
     }
   } else if (state.mode === 'live') {
     const t = (now - state.startWall) / 1000;
-    if (t >= state.endAt) return { stop: true, natural: true };
+    if (t >= state.endAt) return startMelt(now) ? advanceMelt(now, dt) : { stop: true, natural: true };
     const L = state.live;
     if (!L.lastBeat) {
       state.phase = 0; state.toneW = 0;
@@ -1279,7 +1318,7 @@ function advance(now) {
     hudText = `drum ${(1 / P).toFixed(2)} Hz · flicker ${flickerHz.toFixed(2)} Hz · live · ${fmtTime(t)}${state.endAt < Infinity ? ' / ' + fmtTime(state.endAt) : ''}`;
   } else {
     const t = (now - state.startWall) / 1000;
-    if (t >= state.endAt) return { stop: true, natural: true };
+    if (t >= state.endAt) return startMelt(now) ? advanceMelt(now, dt) : { stop: true, natural: true };
     arcE = t;
     flickerHz = +$('fixedHz').value;
     state.phase = (state.phase + flickerHz * dt) % 1;
@@ -1288,6 +1327,7 @@ function advance(now) {
 
   const fadeS = +$('fadeIn').value;
   const fadeF = fadeS > 0 ? Math.min(1, arcE / fadeS) : 1;
+  state.fadeF = fadeF;
   const pulse = shapePulse(state.phase) * fadeF;
   // By default the tone rides the DRUM (one pulse per hit, landing on the strike) so
   // it reinforces the drumming; following the light instead would put a tone blip in
@@ -1296,6 +1336,60 @@ function advance(now) {
   state.toneW = tonePulse(tp) * fadeF;
   const w = pulse * (+$('bright').value / 100);
   return { w, color: mixColor(w), hud: hudText };
+}
+
+/* ---------- melt: flicker → steady ganzfeld ----------
+   Takes over where the session would have ended. The flicker keeps its rate and
+   loses contrast until only an even field is left, which is held, then dimmed. */
+const FIELD_LEVEL = 0.735;   // sRGB value whose luminance is half of full: the average of a
+                             // 50%-duty flicker, so the field doesn't brighten or dim as it settles
+const FIELD_OUT = 20;        // seconds of dimming to the ground color before the return
+
+const clampNum = (id, lo, hi, dflt) => Math.min(hi, Math.max(lo, +$(id).value || dflt));
+
+// returns false when the option is off, so the caller ends the session as usual
+function startMelt(now) {
+  if ($('melt').value !== 'on') return false;
+  let hz;
+  if (state.mode === 'drum') {
+    // the track's median, not its last reading: many journeys close on a rapid
+    // callback, which is no rate to hold for minutes
+    const m = +$('mult').value || 2;
+    hz = state.curve.median * ($('syncMode').value === 'beat' ? Math.max(1, Math.round(m)) : m);
+  } else if (state.mode === 'live') {
+    const m = Math.max(1, Math.round(+$('liveMult').value || 2));
+    hz = m / (state.live.period || state.live.lastPeriod || 0.3);
+  } else {
+    hz = +$('fixedHz').value;
+  }
+  state.melt = {
+    start: now, hz, peak: state.fadeF,
+    meltS: clampNum('meltMins', 0.5, 15, 3) * 60,
+    fieldS: clampNum('fieldMins', 1, 60, 20) * 60,
+  };
+  return true;
+}
+
+function advanceMelt(now, dt) {
+  const M = state.melt;
+  const t = Math.max(0, (now - M.start) / 1000), total = M.meltS + M.fieldS;
+  if (t >= total) return { stop: true, natural: true };
+  const x = Math.min(1, t / M.meltS);
+  const depth = 1 - x * x * (3 - 2 * x);              // flicker contrast, eased 1 → 0
+  const out = Math.min(1, (total - t) / FIELD_OUT);   // 1 until the closing dim
+  state.phase = (state.phase + M.hz * dt) % 1;
+  const w = (FIELD_LEVEL * (1 - depth) + shapePulse(state.phase) * M.peak * depth)
+    * out * (+$('bright').value / 100);
+  // the tone leaves with the drum it was riding; in fixed rate it fades with the flicker
+  state.toneW = state.mode === 'fixed' ? tonePulse(state.phase) * M.peak * depth : 0;
+  if (state.noiseGain) {
+    const v = 0.5 * (+$('noiseVol').value / 100) * (1 - depth) * out;
+    state.noiseGain.gain.setTargetAtTime(v, state.noiseCtx.currentTime, 0.1);
+  }
+  const hud = depth > 0
+    ? `melting · flicker ${M.hz.toFixed(2)} Hz at ${Math.round(depth * 100)}% · ${fmtTime(t)} / ${fmtTime(total)}`
+    : `steady field · ${fmtTime(t)} / ${fmtTime(total)}`;
+  return { w, color: mixColor(w), hud };
 }
 
 // luminance shaping: hard = square wave, soft = cosine fade between ground and flash
@@ -1351,6 +1445,51 @@ function stopTone() {
     try { state.toneCtx.close(); } catch (e) {}
     state.toneCtx = null; state.toneGate = null; state.toneVolNode = null;
   }
+}
+
+// Pink noise for the steady field. Started silent along with the session rather than
+// at the melt, half an hour after the click that lets a page make sound.
+function startNoise() {
+  if ($('melt').value !== 'on') return;
+  try {
+    const c = new (window.AudioContext || window.webkitAudioContext)();
+    if (c.state === 'suspended') c.resume().catch(() => {});
+    const n = Math.round(c.sampleRate * 12), x = Math.round(c.sampleRate * 0.5);
+    const buf = c.createBuffer(2, n, c.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const raw = pinkNoise(n + x), d = buf.getChannelData(ch);
+      d.set(raw.subarray(0, n));
+      // equal-power crossfade of the overrun into the head, so the loop has no seam
+      for (let i = 0; i < x; i++) {
+        const a = i / x * Math.PI / 2;
+        d[i] = raw[i] * Math.sin(a) + raw[n + i] * Math.cos(a);
+      }
+    }
+    const src = c.createBufferSource(); src.buffer = buf; src.loop = true;
+    const g = c.createGain(); g.gain.value = 0;
+    src.connect(g); g.connect(c.destination);
+    src.start();
+    state.noiseCtx = c; state.noiseGain = g;
+  } catch (e) {}
+}
+function stopNoise() {
+  if (state.noiseCtx) {
+    try { state.noiseCtx.close(); } catch (e) {}
+    state.noiseCtx = null; state.noiseGain = null;
+  }
+}
+// white noise through Paul Kellet's three-pole pink filter
+function pinkNoise(n) {
+  const out = new Float32Array(n);
+  let a = 0, b = 0, c = 0;
+  for (let i = -5000; i < n; i++) {   // negative run lets the filter settle
+    const w = Math.random() * 2 - 1;
+    a = 0.99765 * a + w * 0.0990460;
+    b = 0.96300 * b + w * 0.2965164;
+    c = 0.57000 * c + w * 1.0526913;
+    if (i >= 0) out[i] = (a + b + c + w * 0.1848) * 0.15;
+  }
+  return out;
 }
 
 // soft synthesized bell for the return signal
@@ -1455,6 +1594,8 @@ function stop(natural = false) {
   clearTimeout(state.hudTimer);
   $('player').pause();
   stopTone();
+  stopNoise();
+  state.melt = null;
   if (state.xrSession) {
     const s = state.xrSession;
     state.xrSession = null;            // cleared first: the end handler re-enters
